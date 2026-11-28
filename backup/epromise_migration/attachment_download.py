@@ -396,6 +396,27 @@ def _type_names(cur_tx):
 	return names
 
 
+def _type_names_cached(cfg):
+	"""Voucher type names for a source, cached an hour: the page re-reads the type counts on every date
+	change, and opening the voucher database just for these names costs ~1.7 s each time."""
+	key = "epromise_attachment_type_names:" + cfg["name"] + ":" + cfg["transaction_db"]
+	names = frappe.cache.get_value(key)
+	if names:
+		return names
+	names = dict(BUILTIN_TYPE_NAMES)
+	if cfg["transaction_db"]:
+		try:
+			tx = _connect_transactions(cfg)
+			try:
+				names = _type_names(tx.cursor())
+			finally:
+				tx.close()
+		except Exception:
+			return names  # don't cache a failed lookup
+	frappe.cache.set_value(key, names, expires_in_sec=3600)
+	return names
+
+
 def _doc_type_names(cur_tx):
 	"""(TRC_CODE, sub_code) -> attachment document type name (e.g. EMP + E14000 -> 'Passport'), from
 	ePromise's own attachment-type setup. Best effort."""
@@ -464,8 +485,8 @@ def _voucher_details(cur_tx, pairs):
 	return out
 
 
-def _fetch_meta(cfg, trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None):
-	"""ATTACHMENT_DETAIL rows (no blob) matching the filters. Returns (rows, truncated)."""
+def _filters(trc_code=None, from_date=None, to_date=None, file_name=None):
+	"""WHERE fragments (static text) + bound values for the page's filters on ATTACHMENT_DETAIL."""
 	where, params = ["imageobject IS NOT NULL"], {}
 	if trc_code:
 		where.append("TRC_CODE = %(trc)s")
@@ -479,6 +500,14 @@ def _fetch_meta(cfg, trc_code=None, voucher_nos=None, from_date=None, to_date=No
 	if file_name:
 		where.append("ATTACHMENT LIKE %(file_name)s")
 		params["file_name"] = "%" + file_name + "%"
+	return where, params
+
+
+def _fetch_meta(cfg, trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None, limit=None):
+	"""ATTACHMENT_DETAIL rows (no blob) matching the filters. Returns (rows, truncated). Without voucher
+	numbers only the newest `limit` files are returned (at most MAX_LIST_ROWS)."""
+	where, params = _filters(trc_code, from_date, to_date, file_name)
+	limit = min(cint(limit) or MAX_LIST_ROWS, MAX_LIST_ROWS)
 
 	rows, truncated = [], False
 	conn = _connect_attachments(cfg)
@@ -491,13 +520,13 @@ def _fetch_meta(cfg, trc_code=None, voucher_nos=None, from_date=None, to_date=No
 				cur.execute("SELECT " + _META_SELECT + " WHERE " + " AND ".join(where + [clause]), p)
 				rows.extend(cur.fetchall())
 		else:
-			p = dict(params, limit=MAX_LIST_ROWS + 1)
+			p = dict(params, limit=limit + 1)
 			cur.execute(
 				"SELECT TOP (%(limit)s) " + _META_SELECT + " WHERE " + " AND ".join(where)
 				+ " ORDER BY vr_date DESC", p)
 			rows = cur.fetchall()
-			if len(rows) > MAX_LIST_ROWS:
-				rows, truncated = rows[:MAX_LIST_ROWS], True
+			if len(rows) > limit:
+				rows, truncated = rows[:limit], True
 	finally:
 		conn.close()
 	return rows, truncated
@@ -562,69 +591,84 @@ def get_sources():
 
 
 @frappe.whitelist()
-def get_overview(source=None):
-	"""Source database + one line per voucher type that has files, for the page header and the Voucher
-	Type picker."""
+def get_overview(source=None, from_date=None, to_date=None, file_name=None):
+	"""Source header + per-voucher-type counts. The counts follow the page's date range and file-name
+	filter (the type chips re-read them on every change); the totals and first/last attachment date are
+	always for the whole source, so the page can say "nothing in this range, newest file is ...".
+
+	Sizes come from ePromise's own `flen` (the stored file length): SUM(DATALENGTH(imageobject)) has to
+	touch every blob and took 51 s on Attachment_Trading_Ltd (19.8k files, 8 GB, sft-uat 2026-11-28)
+	against 0.3 s for this; flen == DATALENGTH on 300/300 sampled rows there."""
 	_check_role()
 	cfg = source_config(source)
+	file_name = cstr(file_name).strip()
+	filtered = bool(from_date or to_date or file_name)
+	where, params = _filters(None, from_date, to_date, file_name)
+
+	# whole-source totals don't change with the filters: cache them for a few minutes so a date change
+	# costs one query (connect + per-type counts, ~2 s against the remote server) instead of four
+	totals_key = "epromise_attachment_totals:" + cfg["name"] + ":" + cfg["attachment_db"]
+	total = frappe.cache.get_value(totals_key)
 	conn = _connect_attachments(cfg)
 	try:
+		size_sql = "SUM(CAST(ISNULL(flen, 0) AS BIGINT))"
 		cur = conn.cursor()
-		# Sizes come from ePromise's own `flen` (the stored file length): SUM(DATALENGTH(imageobject))
-		# has to touch every blob and took 51 s on Attachment_Trading_Ltd (19.8k files, 8 GB, sft-uat
-		# 2026-11-28) against 0.3 s for this. flen == DATALENGTH on 300/300 sampled rows there; the
-		# per-file sizes in the listing still use DATALENGTH (cheap row by row).
 		try:
 			cur.execute(
-				"SELECT TRC_CODE, COUNT(*) AS files, COUNT(DISTINCT VR_NO) AS vouchers, "
-				"SUM(CAST(ISNULL(flen, 0) AS BIGINT)) AS bytes FROM ATTACHMENT_DETAIL "
-				"WHERE imageobject IS NOT NULL GROUP BY TRC_CODE ORDER BY TRC_CODE"
+				"SELECT TRC_CODE, COUNT(*) AS files, COUNT(DISTINCT VR_NO) AS vouchers, " + size_sql + " AS bytes "
+				"FROM ATTACHMENT_DETAIL WHERE " + " AND ".join(where) + " GROUP BY TRC_CODE ORDER BY TRC_CODE",
+				params,
 			)
 		except Exception:
-			cur = conn.cursor()
+			# no flen column in this ePromise version: counts without sizes
+			size_sql, cur = "0", conn.cursor()
 			cur.execute(
 				"SELECT TRC_CODE, COUNT(*) AS files, COUNT(DISTINCT VR_NO) AS vouchers, 0 AS bytes "
-				"FROM ATTACHMENT_DETAIL WHERE imageobject IS NOT NULL GROUP BY TRC_CODE ORDER BY TRC_CODE"
+				"FROM ATTACHMENT_DETAIL WHERE " + " AND ".join(where) + " GROUP BY TRC_CODE ORDER BY TRC_CODE",
+				params,
 			)
 		types = cur.fetchall()
+		if not total:
+			cur = conn.cursor()
+			cur.execute(
+				"SELECT COUNT(*) AS files, COUNT(DISTINCT VR_NO) AS vouchers, " + size_sql + " AS bytes, "
+				"MIN(vr_date) AS first_date, MAX(vr_date) AS last_date FROM ATTACHMENT_DETAIL "
+				"WHERE imageobject IS NOT NULL"
+			)
+			row = cur.fetchone()
+			total = {"files": cint(row["files"]), "vouchers": cint(row["vouchers"]), "bytes": flt(row["bytes"]),
+				"first_date": cstr(row["first_date"] or ""), "last_date": cstr(row["last_date"] or "")}
+			frappe.cache.set_value(totals_key, total, expires_in_sec=600)
 	finally:
 		conn.close()
 
-	names = dict(BUILTIN_TYPE_NAMES)
-	try:
-		tx = _connect_transactions(cfg) if cfg["transaction_db"] else None
-		if tx is None:
-			raise LookupError
-		try:
-			names = _type_names(tx.cursor())
-		finally:
-			tx.close()
-	except Exception:
-		pass
-
+	names = _type_names_cached(cfg)
 	out = [{
 		"trc_code": cstr(t["TRC_CODE"]).strip(), "trc_name": names.get(cstr(t["TRC_CODE"]).strip(), ""),
 		"files": cint(t["files"]), "vouchers": cint(t["vouchers"]), "bytes": flt(t["bytes"]),
 	} for t in types if cstr(t["TRC_CODE"]).strip()]
 	return {
 		"source": cfg["name"], "label": cfg["label"], "host": cfg["host"],
-		"attachment_db": cfg["attachment_db"], "transaction_db": cfg["transaction_db"], "types": out,
-		"files": sum(t["files"] for t in out), "vouchers": sum(t["vouchers"] for t in out),
-		"bytes": sum(t["bytes"] for t in out),
+		"attachment_db": cfg["attachment_db"], "transaction_db": cfg["transaction_db"],
+		"filtered": filtered, "types": out,
+		"range_files": sum(t["files"] for t in out), "range_vouchers": sum(t["vouchers"] for t in out),
+		"range_bytes": sum(t["bytes"] for t in out),
+		"files": total["files"], "vouchers": total["vouchers"], "bytes": total["bytes"],
+		"first_date": total["first_date"] or None, "last_date": total["last_date"] or None,
 	}
 
 
 @frappe.whitelist()
-def search(source=None, trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None):
+def search(source=None, trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None, limit=None):
 	"""Vouchers with their files for the given filters. Voucher numbers are matched exactly; with none
-	given, the newest files matching the other filters are listed (up to MAX_LIST_ROWS)."""
+	given, the newest `limit` files matching the other filters are listed (at most MAX_LIST_ROWS)."""
 	_check_role()
 	cfg = source_config(source)
 	trc_code = cstr(trc_code).strip()
 	numbers = parse_voucher_nos(voucher_nos)
 	file_name = cstr(file_name).strip()
 
-	rows, truncated = _fetch_meta(cfg, trc_code, numbers, from_date, to_date, file_name)
+	rows, truncated = _fetch_meta(cfg, trc_code, numbers, from_date, to_date, file_name, limit)
 	vouchers = _describe(cfg, rows)
 
 	if numbers:
