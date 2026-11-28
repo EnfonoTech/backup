@@ -322,6 +322,11 @@ frappe.pages["epromise-migration"].on_page_load = function (wrapper) {
 		frappe.set_route("page", "epromise-import");
 	}, { icon: "fa fa-upload" });
 
+	// any voucher's ePromise files -> list + ZIP, whether or not the voucher was migrated
+	page.add_button("📎 Attachment Download", function () {
+		frappe.set_route("epromise-attachment-download");
+	}, { icon: "fa fa-paperclip" });
+
 	// ── Seed Default Mappings ─────────────────────────────────────────────────
 	wrapper.querySelector("#btn-seed-mappings").onclick = function () {
 		const btn = this;
