@@ -1,0 +1,143 @@
+{
+ "actions": [],
+ "autoname": "field:source_name",
+ "creation": "2026-11-28 00:00:00.000000",
+ "description": "One ePromise SQL Server connection to read legacy attachments from (ePromise Attachment Download page). Add one per server or per company database.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "source_name",
+  "enabled",
+  "is_default",
+  "column_break_main",
+  "notes",
+  "server_section",
+  "host",
+  "port",
+  "column_break_server",
+  "username",
+  "password",
+  "databases_section",
+  "attachment_database",
+  "column_break_databases",
+  "transaction_database"
+ ],
+ "fields": [
+  {
+   "fieldname": "source_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Source Name",
+   "reqd": 1,
+   "unique": 1,
+   "description": "Shown in the Source dropdown, e.g. SF Trading Ltd (Live)"
+  },
+  {
+   "default": "1",
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Enabled"
+  },
+  {
+   "default": "0",
+   "fieldname": "is_default",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Default Source",
+   "description": "Selected first on the ePromise Attachment Download page. Only one source can be the default."
+  },
+  {
+   "fieldname": "column_break_main",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "notes",
+   "fieldtype": "Small Text",
+   "label": "Notes"
+  },
+  {
+   "fieldname": "server_section",
+   "fieldtype": "Section Break",
+   "label": "SQL Server"
+  },
+  {
+   "fieldname": "host",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Host",
+   "reqd": 1
+  },
+  {
+   "default": "1433",
+   "fieldname": "port",
+   "fieldtype": "Int",
+   "label": "Port"
+  },
+  {
+   "fieldname": "column_break_server",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "username",
+   "fieldtype": "Data",
+   "label": "Username",
+   "reqd": 1
+  },
+  {
+   "fieldname": "password",
+   "fieldtype": "Password",
+   "label": "Password",
+   "reqd": 1
+  },
+  {
+   "description": "Save the source, then use Scan Server (top right) to pick from the databases on this server.",
+   "fieldname": "databases_section",
+   "fieldtype": "Section Break",
+   "label": "Databases"
+  },
+  {
+   "description": "ePromise database that holds ATTACHMENT_DETAIL (the files), e.g. Attachment_Trading_Ltd",
+   "fieldname": "attachment_database",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Attachment Database"
+  },
+  {
+   "fieldname": "column_break_databases",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Optional. ePromise transactional database (dichdata), used only to show voucher type names, party, amount and employee names, e.g. SF_Trading_Ltd_fortest",
+   "fieldname": "transaction_database",
+   "fieldtype": "Data",
+   "label": "Voucher Database"
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-28 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "ePromise Migration",
+ "name": "ePromise Attachment Source",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "source_name",
+ "track_changes": 1
+}

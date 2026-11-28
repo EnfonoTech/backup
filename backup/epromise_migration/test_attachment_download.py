@@ -1,8 +1,8 @@
-# backup/epromise_migration/test_attachment_export.py
-"""Unit tests for the pure parts of attachment_export (no SQL Server, no database writes).
+# backup/epromise_migration/test_attachment_download.py
+"""Unit tests for the pure parts of attachment_download (no SQL Server, no database writes).
 
 Run inside a bench (needs frappe importable and a site for frappe.throw's translation lookup):
-	cd frappe-bench/sites && ../env/bin/python -m unittest backup.epromise_migration.test_attachment_export
+	cd frappe-bench/sites && ../env/bin/python -m unittest backup.epromise_migration.test_attachment_download
 """
 
 import csv
@@ -12,7 +12,7 @@ import tempfile
 import unittest
 import zipfile
 
-from backup.epromise_migration import attachment_export as ae
+from backup.epromise_migration import attachment_download as ae
 
 
 class TestParseVoucherNos(unittest.TestCase):
@@ -121,3 +121,17 @@ class TestWriteZip(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class TestSuggestVoucherDatabase(unittest.TestCase):
+	def test_pairs_by_name(self):
+		from backup.epromise_migration.doctype.epromise_attachment_source.epromise_attachment_source import (
+			suggest_voucher_database,
+		)
+
+		vouchers = ["SF_Trading_Ltd", "SF_Trading_Ltd2024", "SF_Trading_Ltd_fortest", "SteelForce_Bahrain_26",
+			"SteelForce_Factory_fortest"]
+		self.assertEqual(suggest_voucher_database("Attachment_Trading_Ltd", vouchers), "SF_Trading_Ltd")
+		self.assertEqual(suggest_voucher_database("Attachment_Bahrain26", vouchers), "SteelForce_Bahrain_26")
+		self.assertEqual(suggest_voucher_database("Attachment_Factory_fortest", vouchers), "SteelForce_Factory_fortest")
+		self.assertEqual(suggest_voucher_database("Attachment_Zzz", vouchers), "")

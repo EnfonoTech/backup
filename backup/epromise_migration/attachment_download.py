@@ -1,4 +1,4 @@
-# backup/epromise_migration/attachment_export.py
+# backup/epromise_migration/attachment_download.py
 """ePromise Attachment Download -- list the files ePromise keeps for any voucher(s) and download them as
 one ZIP, straight from the ePromise SQL Server.
 
@@ -6,8 +6,11 @@ Powers the "ePromise Attachment Download" desk page. Nothing in ERPNext is read 
 vouchers do NOT need to exist in ERPNext (that is the whole point -- the "ePromise Attachment
 Verification" page is the one that matches files to migrated documents).
 
-Where the files live: the per-company Attachment_* database named in ePromise Settings > Attachment
-Database Name, table ATTACHMENT_DETAIL, one row per file, primary key FY_CODE + TRC_CODE + VR_NO +
+Where the files come from: an "ePromise Attachment Source" record (DocType in this module) = one SQL
+Server login + an Attachment_* database + optionally the matching voucher database. The page has a Source
+dropdown, so several servers/company databases can be browsed side by side. With no source records at
+all, ePromise Settings (the migration's own connection) is used instead. The files are in table
+ATTACHMENT_DETAIL, one row per file, primary key FY_CODE + TRC_CODE + VR_NO +
 SR_NO + DSR_NO, the bytes in `imageobject`. The file NAME (ATTACHMENT) is not unique within a voucher
 (the same "Scan.pdf" twice is common), so every file here is addressed by the full primary key, never by
 its name. Voucher context (date, party, amount) and readable names (voucher type, employee, document
@@ -24,6 +27,10 @@ a day are removed whenever a new one starts.
 
 SQL: every value goes through a bound %(name)s parameter. The only text ever joined into a statement is
 a hardcoded column name and the generated placeholder names (see in_clause).
+
+History: this module was attachment_export.py in 37079c5/efbfa71; renamed when sources were added so a
+running bench picks the new code up as a fresh import (gunicorn workers that had imported the old module
+keep it until their next restart).
 """
 
 import csv
@@ -81,37 +88,98 @@ def _check_role():
 		frappe.throw(_("Only a System Manager can download ePromise attachments."), frappe.PermissionError)
 
 
-def _settings():
-	settings = frappe.get_single("ePromise Settings")
+SOURCE_DOCTYPE = "ePromise Attachment Source"
+SETTINGS_SOURCE = "ePromise Settings"  # pseudo source: the migration's own connection
+
+
+def _sources_table_exists():
+	try:
+		return bool(frappe.db.table_exists(SOURCE_DOCTYPE))
+	except Exception:
+		return False
+
+
+def list_sources():
+	"""Enabled sources that name an attachment database, the default first. Falls back to ePromise
+	Settings only when no source record exists at all."""
+	rows = []
+	if _sources_table_exists():
+		rows = frappe.get_all(
+			SOURCE_DOCTYPE,
+			filters={"enabled": 1, "attachment_database": ["is", "set"]},
+			fields=["name", "source_name", "host", "attachment_database", "transaction_database", "is_default"],
+			order_by="is_default desc, source_name asc",
+		)
+	out = [{
+		"name": r.name, "label": r.source_name or r.name, "host": r.host,
+		"attachment_database": r.attachment_database, "transaction_database": r.transaction_database,
+		"is_default": cint(r.is_default),
+	} for r in rows]
+	if not out and not (_sources_table_exists() and frappe.db.count(SOURCE_DOCTYPE)):
+		s = frappe.get_single("ePromise Settings")
+		if cstr(s.mssql_host).strip():
+			out.append({
+				"name": SETTINGS_SOURCE, "label": _("ePromise Settings"), "host": cstr(s.mssql_host).strip(),
+				"attachment_database": cstr(s.get("attachment_mssql_database") or s.mssql_database).strip(),
+				"transaction_database": cstr(s.mssql_database).strip(), "is_default": 1,
+			})
+	return out
+
+
+def source_config(source=None, require_enabled=True):
+	"""Connection details for `source` (an ePromise Attachment Source name), the default source when
+	none is given, or ePromise Settings (only when there are no sources, or asked for by name)."""
+	source = cstr(source).strip()
+	if not source:
+		available = list_sources()
+		if not available:
+			frappe.throw(_("No ePromise Attachment Source is set up yet. Add one under ePromise Attachment Source."))
+		source = available[0]["name"]
+
+	if source == SETTINGS_SOURCE:
+		s = frappe.get_single("ePromise Settings")
+		return {
+			"name": SETTINGS_SOURCE, "label": _("ePromise Settings"),
+			"host": cstr(s.mssql_host).strip(), "port": cint(s.mssql_port) or 1433,
+			"user": cstr(s.mssql_username).strip(),
+			"password": s.get_password("mssql_password", raise_exception=False) or "",
+			"attachment_db": cstr(s.get("attachment_mssql_database")).strip() or cstr(s.mssql_database).strip(),
+			"transaction_db": cstr(s.mssql_database).strip(),
+		}
+
+	if not _sources_table_exists() or not frappe.db.exists(SOURCE_DOCTYPE, source):
+		frappe.throw(_("ePromise Attachment Source {0} does not exist.").format(source))
+	doc = frappe.get_doc(SOURCE_DOCTYPE, source)
+	if require_enabled and not doc.enabled:
+		frappe.throw(_("ePromise Attachment Source {0} is disabled.").format(source))
 	return {
-		"host": cstr(settings.mssql_host).strip(),
-		"port": cint(settings.mssql_port) or 1433,
-		"user": cstr(settings.mssql_username).strip(),
-		"password": settings.get_password("mssql_password", raise_exception=False) or "",
-		"attachment_db": cstr(settings.get("attachment_mssql_database")).strip(),
-		"transaction_db": cstr(settings.mssql_database).strip(),
+		"name": doc.name, "label": doc.source_name or doc.name,
+		"host": cstr(doc.host).strip(), "port": cint(doc.port) or 1433, "user": cstr(doc.username).strip(),
+		"password": doc.get_password("password", raise_exception=False) or "",
+		"attachment_db": cstr(doc.attachment_database).strip(),
+		"transaction_db": cstr(doc.transaction_database).strip(),
 	}
 
 
-def _connect(database):
+def connect(cfg, database):
 	import pymssql
 
-	s = _settings()
-	if not s["host"] or not s["user"] or not database:
-		frappe.throw(_("ePromise Settings is missing the SQL Server Host, Username or Database Name."))
+	if not cfg["host"] or not cfg["user"] or not database:
+		frappe.throw(_("Source {0} is missing the host, username or database name.").format(cfg["label"]))
 	return pymssql.connect(
-		server=s["host"], port=s["port"], database=database, user=s["user"], password=s["password"],
+		server=cfg["host"], port=cfg["port"], database=database, user=cfg["user"], password=cfg["password"],
 		as_dict=True, login_timeout=20,
 	)
 
 
-def _connect_attachments():
-	s = _settings()
-	return _connect(s["attachment_db"] or s["transaction_db"])
+def _connect_attachments(cfg):
+	if not cfg["attachment_db"]:
+		frappe.throw(_("Source {0} has no Attachment Database yet. Open it and use Scan Server.").format(cfg["label"]))
+	return connect(cfg, cfg["attachment_db"])
 
 
-def _connect_transactions():
-	return _connect(_settings()["transaction_db"])
+def _connect_transactions(cfg):
+	return connect(cfg, cfg["transaction_db"])
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -396,7 +464,7 @@ def _voucher_details(cur_tx, pairs):
 	return out
 
 
-def _fetch_meta(trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None):
+def _fetch_meta(cfg, trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None):
 	"""ATTACHMENT_DETAIL rows (no blob) matching the filters. Returns (rows, truncated)."""
 	where, params = ["imageobject IS NOT NULL"], {}
 	if trc_code:
@@ -413,7 +481,7 @@ def _fetch_meta(trc_code=None, voucher_nos=None, from_date=None, to_date=None, f
 		params["file_name"] = "%" + file_name + "%"
 
 	rows, truncated = [], False
-	conn = _connect_attachments()
+	conn = _connect_attachments(cfg)
 	try:
 		cur = conn.cursor()
 		if voucher_nos:
@@ -435,12 +503,12 @@ def _fetch_meta(trc_code=None, voucher_nos=None, from_date=None, to_date=None, f
 	return rows, truncated
 
 
-def _describe(rows):
+def _describe(cfg, rows):
 	"""Group raw ATTACHMENT_DETAIL rows into vouchers and add the readable labels."""
 	pairs = {(cstr(r["TRC_CODE"]).strip(), cstr(r["VR_NO"]).strip()) for r in rows}
 	type_names, doc_types, details = dict(BUILTIN_TYPE_NAMES), {}, {}
 	try:
-		conn = _connect_transactions()
+		conn = _connect_transactions(cfg) if cfg["transaction_db"] else None
 	except Exception:
 		conn = None  # no transactional database configured -- files still list, just unlabelled
 	if conn:
@@ -487,12 +555,19 @@ def _describe(rows):
 
 
 @frappe.whitelist()
-def get_overview():
+def get_sources():
+	"""The Source dropdown: enabled sources (default first), or ePromise Settings when none exist."""
+	_check_role()
+	return list_sources()
+
+
+@frappe.whitelist()
+def get_overview(source=None):
 	"""Source database + one line per voucher type that has files, for the page header and the Voucher
 	Type picker."""
 	_check_role()
-	s = _settings()
-	conn = _connect_attachments()
+	cfg = source_config(source)
+	conn = _connect_attachments(cfg)
 	try:
 		cur = conn.cursor()
 		# Sizes come from ePromise's own `flen` (the stored file length): SUM(DATALENGTH(imageobject))
@@ -517,7 +592,9 @@ def get_overview():
 
 	names = dict(BUILTIN_TYPE_NAMES)
 	try:
-		tx = _connect_transactions()
+		tx = _connect_transactions(cfg) if cfg["transaction_db"] else None
+		if tx is None:
+			raise LookupError
 		try:
 			names = _type_names(tx.cursor())
 		finally:
@@ -530,24 +607,25 @@ def get_overview():
 		"files": cint(t["files"]), "vouchers": cint(t["vouchers"]), "bytes": flt(t["bytes"]),
 	} for t in types if cstr(t["TRC_CODE"]).strip()]
 	return {
-		"host": s["host"], "attachment_db": s["attachment_db"] or s["transaction_db"],
-		"transaction_db": s["transaction_db"], "types": out,
+		"source": cfg["name"], "label": cfg["label"], "host": cfg["host"],
+		"attachment_db": cfg["attachment_db"], "transaction_db": cfg["transaction_db"], "types": out,
 		"files": sum(t["files"] for t in out), "vouchers": sum(t["vouchers"] for t in out),
 		"bytes": sum(t["bytes"] for t in out),
 	}
 
 
 @frappe.whitelist()
-def search(trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None):
+def search(source=None, trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_name=None):
 	"""Vouchers with their files for the given filters. Voucher numbers are matched exactly; with none
 	given, the newest files matching the other filters are listed (up to MAX_LIST_ROWS)."""
 	_check_role()
+	cfg = source_config(source)
 	trc_code = cstr(trc_code).strip()
 	numbers = parse_voucher_nos(voucher_nos)
 	file_name = cstr(file_name).strip()
 
-	rows, truncated = _fetch_meta(trc_code, numbers, from_date, to_date, file_name)
-	vouchers = _describe(rows)
+	rows, truncated = _fetch_meta(cfg, trc_code, numbers, from_date, to_date, file_name)
+	vouchers = _describe(cfg, rows)
 
 	if numbers:
 		order = {vr: i for i, vr in enumerate(numbers)}
@@ -566,10 +644,11 @@ def search(trc_code=None, voucher_nos=None, from_date=None, to_date=None, file_n
 
 
 @frappe.whitelist()
-def download_file(fy_code, trc_code, vr_no, sr_no, dsr_no):
+def download_file(fy_code, trc_code, vr_no, sr_no, dsr_no, source=None):
 	"""One file, straight from ePromise."""
 	_check_role()
-	conn = _connect_attachments()
+	cfg = source_config(source)
+	conn = _connect_attachments(cfg)
 	try:
 		cur = conn.cursor()
 		cur.execute(_BLOB_BY_KEY, {"fy": cstr(fy_code), "trc": cstr(trc_code), "vr": cstr(vr_no),
@@ -641,10 +720,11 @@ def _parse_keys(keys):
 
 
 @frappe.whitelist(methods=["POST"])
-def start_zip(keys):
+def start_zip(keys, source=None):
 	"""Queue a ZIP of the chosen files (`keys` = the `key` of each file from `search`). Returns a token to
 	poll with `zip_status`."""
 	_check_role()
+	cfg = source_config(source)
 	keys = _parse_keys(keys)
 	if not keys:
 		frappe.throw(_("Select at least one file."))
@@ -653,13 +733,13 @@ def start_zip(keys):
 
 	wanted = set(keys)
 	numbers = sorted({k.split("|")[2] for k in keys})
-	rows, _truncated = _fetch_meta(voucher_nos=numbers)
+	rows, _truncated = _fetch_meta(cfg, voucher_nos=numbers)
 	rows = [r for r in rows if row_key(r["FY_CODE"], r["TRC_CODE"], r["VR_NO"], r["SR_NO"], r["DSR_NO"]) in wanted]
 	if not rows:
 		frappe.throw(_("None of the selected files were found in ePromise any more."))
 
 	items = []
-	for v in _describe(rows):
+	for v in _describe(cfg, rows):
 		for f in v["files"]:
 			items.append({
 				"fy_code": v["fy_code"], "trc_code": v["trc_code"], "trc_name": v["trc_name"],
@@ -685,20 +765,20 @@ def start_zip(keys):
 	_set_state(token, {
 		"status": "queued", "user": frappe.session.user, "done": 0, "total": len(items),
 		"bytes_done": 0, "bytes_total": total_bytes, "missing": 0, "file_name": zip_name,
-		"vouchers": voucher_count, "error": None,
+		"vouchers": voucher_count, "error": None, "source": cfg["name"], "source_label": cfg["label"],
 	})
 	# ~0.35 MB/s from the remote SQL Server (sft-uat, 2026-11-28) plus a round trip per file; generous
 	# headroom, capped at 2 h.
 	timeout = min(7200, max(600, int(total_bytes / (150 * 1024)) + 2 * len(items)))
 	frappe.enqueue(
-		"backup.epromise_migration.attachment_export.build_zip_job",
+		"backup.epromise_migration.attachment_download.build_zip_job",
 		queue="long", timeout=timeout, job_name="epromise_attachment_zip_" + token,
-		token=token, items=items,
+		token=token, items=items, source=cfg["name"],
 	)
 	return {"token": token, "files": len(items), "bytes": total_bytes, "file_name": zip_name}
 
 
-def build_zip_job(token, items):
+def build_zip_job(token, items, source=None):
 	state = _get_state(token) or {}
 	state.update({"status": "running", "started": cstr(now_datetime())})
 	_set_state(token, state)
@@ -708,6 +788,7 @@ def build_zip_job(token, items):
 	final_path = os.path.join(folder, state.get("file_name") or "attachments.zip")
 	temp_path = final_path + ".part"
 	conn = {"c": None}
+	cfg = {"c": None}
 
 	def fetch_blob(item):
 		params = {"fy": item["fy_code"], "trc": item["trc_code"], "vr": item["vr_no"],
@@ -715,7 +796,7 @@ def build_zip_job(token, items):
 		for attempt in (1, 2):
 			try:
 				if conn["c"] is None:
-					conn["c"] = _connect_attachments()
+					conn["c"] = _connect_attachments(cfg["c"])
 				cur = conn["c"].cursor()
 				cur.execute(_BLOB_BY_KEY, params)
 				row = cur.fetchone()
@@ -741,6 +822,7 @@ def build_zip_job(token, items):
 		_set_state(token, state)
 
 	try:
+		cfg["c"] = source_config(source)  # a deleted/disabled source fails the job here, cleanly
 		_manifest, written, missing = write_zip(temp_path, items, fetch_blob, on_progress)
 		os.replace(temp_path, final_path)
 		state.update({
@@ -777,7 +859,7 @@ def _own_state(token):
 def zip_status(token):
 	token, state = _own_state(token)
 	return {k: state.get(k) for k in ("status", "done", "total", "bytes_done", "bytes_total", "missing",
-		"written", "file_name", "error", "zip_bytes")}
+		"written", "file_name", "error", "zip_bytes", "source_label")}
 
 
 @frappe.whitelist()

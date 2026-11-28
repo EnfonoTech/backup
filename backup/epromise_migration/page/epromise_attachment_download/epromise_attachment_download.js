@@ -2,14 +2,32 @@
 //
 // ePromise Attachment Download: pick a voucher type and one or many voucher numbers, see every file
 // ePromise keeps for them, then download a single file or one ZIP of the selection. Reads the ePromise
-// SQL Server directly -- the vouchers do NOT need to exist in ERPNext.
-// Server side: backup/epromise_migration/attachment_export.py
+// SQL Server directly -- the vouchers do NOT need to exist in ERPNext. The Source dropdown picks which
+// server/database to read (DocType "ePromise Attachment Source"; ePromise Settings when none exist).
+// Server side: backup/epromise_migration/attachment_download.py
 //
 // Everything lives inside this IIFE: desk page scripts share the window's global scope, and a top-level
 // const/class here would clash with another page script that happens to use the same name.
 (function () {
-	const API = "backup.epromise_migration.attachment_export.";
+	const API = "backup.epromise_migration.attachment_download.";
 	const POLL_MS = 2000;
+	const SOURCE_KEY = "epromise_attachment_download:source";
+
+	function remembered_source() {
+		try {
+			return localStorage.getItem(SOURCE_KEY) || "";
+		} catch (e) {
+			return "";
+		}
+	}
+
+	function remember_source(name) {
+		try {
+			localStorage.setItem(SOURCE_KEY, name || "");
+		} catch (e) {
+			// private window / blocked storage: just don't remember
+		}
+	}
 
 	const esc = (v) => frappe.utils.escape_html(v == null ? "" : String(v));
 
@@ -43,20 +61,33 @@
 		wrapper.epromise_attachment_download = new EPromiseAttachmentDownload(page);
 	};
 
+	// "Open Attachment Download" on a source form arrives with frappe.route_options.source
+	frappe.pages["epromise-attachment-download"].on_page_show = function (wrapper) {
+		const ctl = wrapper.epromise_attachment_download;
+		const wanted = frappe.route_options && frappe.route_options.source;
+		if (ctl && wanted) {
+			frappe.route_options = null;
+			ctl.use_source(wanted);
+		}
+	};
+
 	class EPromiseAttachmentDownload {
 		constructor(page) {
 			this.page = page;
 			this.vouchers = [];
 			this.selected = new Set(); // file keys
 			this.expanded = new Set(); // voucher indexes
+			this.sources = [];
+			this.source = null;
 			this.make();
-			this.load_overview();
+			this.load_sources();
 		}
 
 		// ── layout ──────────────────────────────────────────────────────────────────────────────
 		make() {
 			const me = this;
 			this.page.add_button(__("ePromise Migration"), () => frappe.set_route("epromise-migration"));
+			this.page.add_button(__("Manage Sources"), () => frappe.set_route("List", "ePromise Attachment Source"));
 			this.update_primary();
 
 			this.$body = $(`
@@ -71,6 +102,16 @@
 			this.fields = new frappe.ui.FieldGroup({
 				body: this.$body.find(".epad-filters"),
 				fields: [
+					{
+						fieldtype: "Select",
+						fieldname: "source",
+						label: __("Source"),
+						options: [""],
+						change: () => {
+							const v = me.fields.get_value("source");
+							if (v && v !== me.source) me.use_source(v);
+						},
+					},
 					{ fieldtype: "Select", fieldname: "trc_code", label: __("Voucher Type"), options: [""] },
 					{ fieldtype: "Data", fieldname: "file_name", label: __("File Name Contains") },
 					{ fieldtype: "Column Break" },
@@ -111,11 +152,74 @@
 			);
 		}
 
+		load_sources() {
+			this.$source.html(`<span class="text-muted">${__("Loading sources…")}</span>`);
+			frappe.call({
+				method: API + "get_sources",
+				callback: (r) => {
+					this.sources = r.message || [];
+					const field = this.fields.get_field("source");
+					if (!this.sources.length) {
+						field.df.options = [""];
+						field.refresh();
+						this.$source.html(
+							`<div class="alert alert-warning">${__(
+								"No ePromise server is set up yet."
+							)} <a href="/app/epromise-attachment-source/new">${__("Add an ePromise Attachment Source")}</a></div>`
+						);
+						return;
+					}
+					field.df.options = this.sources.map((s) => ({
+						value: s.name,
+						label: `${s.label} — ${s.attachment_database}${s.host ? " @ " + s.host : ""}`,
+					}));
+					field.refresh();
+					const names = this.sources.map((s) => s.name);
+					const wanted =
+						this.load_sources_then ||
+						(frappe.route_options && frappe.route_options.source) ||
+						remembered_source();
+					this.load_sources_then = null;
+					if (frappe.route_options && frappe.route_options.source) frappe.route_options = null;
+					this.use_source(names.includes(wanted) ? wanted : names[0]);
+				},
+				error: () => this.$source.html(""),
+			});
+		}
+
+		use_source(name) {
+			if (!this.sources.some((s) => s.name === name)) {
+				// a source added after the page was opened: reload the list first
+				this.load_sources_then = name;
+				return this.load_sources();
+			}
+			this.source = name;
+			remember_source(name);
+			if (this.fields.get_value("source") !== name) this.fields.set_value("source", name);
+			// a new source means new voucher types and different files: start clean
+			this.result = null;
+			this.vouchers = [];
+			this.selected = new Set();
+			this.expanded = new Set();
+			this.selection = null;
+			this.fields.set_value("trc_code", "");
+			this.$results.html(
+				`<div class="text-muted">${__(
+					"Choose a voucher type and/or enter voucher numbers, then Find Attachments."
+				)}</div>`
+			);
+			this.update_primary();
+			this.load_overview();
+		}
+
 		load_overview() {
+			const source = this.source;
 			this.$source.html(`<span class="text-muted">${__("Connecting to ePromise…")}</span>`);
 			frappe.call({
 				method: API + "get_overview",
+				args: { source },
 				callback: (r) => {
+					if (source !== this.source) return; // the user switched source meanwhile
 					const o = r.message || {};
 					const types = o.types || [];
 					const field = this.fields.get_field("trc_code");
@@ -136,14 +240,18 @@
 							` <span class="text-muted">— ${o.files || 0} ${__("files in")} ${o.vouchers || 0} ${__(
 								"vouchers"
 							)}, ${fmt_bytes(o.bytes)}. ${__("Vouchers do not need to exist in ERPNext.")}</span>` +
-							` <a href="/app/epromise-settings" class="small">${__("Change in ePromise Settings")}</a>`
+							(o.source === "ePromise Settings"
+								? ` <a href="/app/epromise-settings" class="small">${__("Change in ePromise Settings")}</a>`
+								: ` <a href="/app/epromise-attachment-source/${encodeURIComponent(o.source)}" class="small">${__(
+										"Edit source"
+								  )}</a>`)
 					);
 				},
 				error: () => {
 					this.$source.html(
 						`<div class="alert alert-danger">${__(
-							"Could not reach the ePromise attachment database. Check ePromise Settings (host, user, password, Attachment Database Name)."
-						)} <a href="/app/epromise-settings">${__("Open ePromise Settings")}</a></div>`
+							"Could not reach this source's attachment database. Check its host, login and Attachment Database."
+						)} <a href="/app/epromise-attachment-source">${__("Open ePromise Attachment Sources")}</a></div>`
 					);
 				},
 			});
@@ -151,11 +259,17 @@
 
 		// ── search + render ─────────────────────────────────────────────────────────────────────
 		search() {
+			if (!this.source) {
+				frappe.msgprint(__("Pick a Source first."));
+				return;
+			}
+			const source = this.source;
 			const v = this.fields.get_values(true) || {};
 			this.$results.html(`<div class="text-muted">${__("Searching ePromise…")}</div>`);
 			frappe.call({
 				method: API + "search",
 				args: {
+					source: this.source,
 					trc_code: v.trc_code || null,
 					voucher_nos: v.voucher_nos || null,
 					from_date: v.from_date || null,
@@ -163,6 +277,7 @@
 					file_name: v.file_name || null,
 				},
 				callback: (r) => {
+					if (source !== this.source) return; // switched source while searching
 					const d = r.message || {};
 					this.result = d;
 					this.vouchers = d.vouchers || [];
@@ -264,7 +379,14 @@
 					"/api/method/" +
 					API +
 					"download_file?" +
-					$.param({ fy_code: v.fy_code, trc_code: v.trc_code, vr_no: v.vr_no, sr_no: f.sr_no, dsr_no: f.dsr_no });
+					$.param({
+						fy_code: v.fy_code,
+						trc_code: v.trc_code,
+						vr_no: v.vr_no,
+						sr_no: f.sr_no,
+						dsr_no: f.dsr_no,
+						source: this.source,
+					});
 				const meta = [f.doc_type, f.remarks, f.created_user ? __("by") + " " + f.created_user : ""]
 					.filter(Boolean)
 					.join(" · ");
@@ -383,7 +505,7 @@
 			}
 			frappe.call({
 				method: API + "start_zip",
-				args: { keys: JSON.stringify(keys) },
+				args: { keys: JSON.stringify(keys), source: this.source },
 				freeze: true,
 				freeze_message: __("Starting the ZIP…"),
 				callback: (r) => r.message && this.track(r.message),
